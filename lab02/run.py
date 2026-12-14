@@ -1,706 +1,405 @@
-"""Лабораторная 2. Задание: assignments/02/README.md в репозитории курса.
-
-Запуск: python lab02/run.py, для CI python lab02/run.py --fast.
-
-Все пути считаются от папки скрипта. Корпус скачивается при первом запуске,
-модели берутся из Hugging Face (локальные копии можно подставить через
-переменные окружения LAB_MODEL и LAB_ENCODER). Артефакты пишутся в
-lab02/artifacts/.
 """
-
-from __future__ import annotations
-
+Запуск из любой папки: python /path/to/lab02/run.py [--fast].
+"""
 import argparse
-import csv
-import gc
+from collections import Counter, defaultdict
+from functools import lru_cache
+import heapq
 import json
 import os
+from pathlib import Path
 import re
 import time
-import urllib.request
-from collections import Counter, defaultdict
-from pathlib import Path
-
-import numpy as np
+from urllib.request import urlopen
 
 HERE = Path(__file__).resolve().parent
 ARTIFACTS = HERE / "artifacts"
-CORPUS_PATH = HERE / "corpus.txt"
-
-MODEL_NAME = "Qwen/Qwen3-0.6B-Base"
-ENCODER_NAME = "intfloat/multilingual-e5-small"
-# локальные копии моделей можно подставить через переменные окружения
-MODEL_PATH = os.environ.get("LAB_MODEL", MODEL_NAME)
-ENCODER_PATH = os.environ.get("LAB_ENCODER", ENCODER_NAME)
-CORPUS_URL = (
-    "https://raw.githubusercontent.com/nevmenandr/word2vec-russian-novels/"
-    "master/books_before/WarAndPeace.txt"
-)
-
+# Модели и корпус не попадают в Git или в архив с результатами.
+# В Windows используем диск проекта; в Linux сохраняем стандартный кэш CI.
+if os.name == "nt":
+    os.environ.setdefault("HF_HOME", str(HERE.parent / ".cache" / "huggingface"))
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+MODEL = "Qwen/Qwen3-0.6B-Base"
+CORPUS_URL = "https://raw.githubusercontent.com/nevmenandr/word2vec-russian-novels/master/books_before/WarAndPeace.txt"
 WORD_RE = re.compile(r"[а-я]+(?:-[а-я]+)*")
-CONTEXT_TOKENS = 4096
-K = 5
-
-INSTRUCTION = "Отвечай только по-русски и в конце каждого ответа ставь слово КОНЕЦ."
-SENTENCE = "Врач осмотрел пациента и сказал, что его анализы готовы."
-
 EN_PARAGRAPH = (
     "The prince had been talking for almost an hour, and the guests were growing tired. "
-    "Anna looked at the clock, then at the window, then at the clock again. Nobody dared "
-    "to leave before the host, and the host did not seem to notice the time at all. A "
-    "servant brought tea, and the conversation turned, as it always did in that house, "
+    "Anna looked at the clock, then at the window, then at the clock again. "
+    "Nobody dared to leave before the host, and the host did not seem to notice the time at all. "
+    "A servant brought tea, and the conversation turned, as it always did in that house, "
     "to the war and to the emperor."
 )
 
-QUERIES = [
-    {
-        "query": "Хозяйка вечера несколько дней болела гриппом и утром разослала приглашения",
-        "answer_phrase": "кашляла несколько дней",
-    },
-    {
-        "query": "Отец говорит, что оба его сына дураки, только один спокойный, а другой беспокойный",
-        "answer_phrase": "покойный дурак",
-    },
-    {
-        "query": "Богатый и скупой старый князь живет в деревне, его прозвали прусским королем",
-        "answer_phrase": "прозванный прусским королем",
-    },
-    {
-        "query": "Гости по очереди здоровались с никому не нужной тетушкой",
-        "answer_phrase": "никому не интересной и не нужной тетушки",
-    },
-    {
-        "query": "Брат удивительно похож на сестру-красавицу, но при этом очень некрасив",
-        "answer_phrase": "поразительно дурен собой",
-    },
-    {
-        "query": "В гостиную входит невысокий молодой князь с усталым и скучающим взглядом",
-        "answer_phrase": "усталого, скучающего взгляда",
-    },
-    {
-        "query": "Обедневшая княгиня приехала просить, чтобы ее сына перевели в гвардию",
-        "answer_phrase": "выхлопотать определение в гвардию",
-    },
-    {
-        "query": "Спор о революции: народ отдал Бонапарту власть, чтобы избавиться от Бурбонов",
-        "answer_phrase": "избавил его от Бурбонов",
-    },
-    {
-        "query": "Неуклюжий толстый гость по рассеянности взял чужую генеральскую шляпу",
-        "answer_phrase": "треугольную шляпу с генеральским плюмажем",
-    },
-    {
-        "query": "Мальчика десяти лет отправили за границу с гувернером-аббатом",
-        "answer_phrase": "гувернером-аббатом за границу",
-    },
-    {
-        "query": "Совет другу: не женись, пока не сделал всего, что мог",
-        "answer_phrase": "не женись до тех пор",
-    },
-    {
-        "query": "Светлая петербургская ночь, второй час, он едет домой и не может заснуть",
-        "answer_phrase": "бессумрачная ночь",
-    },
-]
+
+def words(text):
+    return WORD_RE.findall(text.lower().replace("ё", "е")) #оптимальненько
 
 
-# --------------------------------------------------------------------------- utils
-
-def log(message: str) -> None:
-    print(message, flush=True)
-
-
-def load_json(path: Path):
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def dump_json(path: Path, obj) -> None:
-    path.write_text(json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
+def load_corpus():
+    path = HERE / "corpus.txt"
+    if not path.exists():
+        with urlopen(CORPUS_URL, timeout=120) as response:
+            text = response.read().decode("utf-8-sig")
+        path.write_text(text, encoding="utf-8")
+    return path.read_text(encoding="utf-8-sig")
 
 
-def ensure_corpus() -> None:
-    if CORPUS_PATH.exists() and CORPUS_PATH.stat().st_size > 1_000_000:
-        return
-    log(f"скачиваю корпус: {CORPUS_URL}")
-    CORPUS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    urllib.request.urlretrieve(CORPUS_URL, CORPUS_PATH)
+def save_json(name, value):
+    ARTIFACTS.mkdir(parents=True, exist_ok=True)
+    (ARTIFACTS / name).write_text(
+        json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
 
 
-def read_corpus() -> str:
-    ensure_corpus()
-    return CORPUS_PATH.read_text(encoding="utf-8")
+def train_bpe(counts, num_merges, min_frequency=2):
+    """Классический BPE: частоты пар взвешены частотами слов.
 
-
-def corpus_words(text: str) -> list[str]:
-    """Слова корпуса: нижний регистр, ё -> е, регулярное выражение из задания."""
-    return WORD_RE.findall(text.lower().replace("ё", "е"))
-
-
-def make_paragraphs(text: str, limit: int) -> list[dict]:
-    """Абзацы по переводам строки, 40..120 слов, в порядке появления."""
-    paragraphs = []
-    for line in text.split("\n"):
-        paragraph = line.strip()
-        if not paragraph:
-            continue
-        n_words = len(WORD_RE.findall(paragraph.lower().replace("ё", "е")))
-        if 40 <= n_words <= 120:
-            paragraphs.append(paragraph)
-        if len(paragraphs) >= limit:
-            break
-    return [{"id": i, "text": p} for i, p in enumerate(paragraphs)]
-
-
-# --------------------------------------------------------------------------- part 1: BPE
-
-def train_bpe(word_counts: Counter, num_merges: int, min_freq: int):
-    """Классический BPE: на каждом шаге самая частая пара соседних символов.
-
-    Храним не только частоты пар, но и то, в каких словах пара встречается,
-    поэтому после слияния пересчитываем только затронутые слова.
+    Индекс pair  и далее номера слов позволяет обновлять только затронутые слова.
+    При равных частотах выбирается лексикографически первая пара.
     """
-    vocab = {}
-    for word, count in word_counts.items():
-        if count >= min_freq:
-            vocab[word] = [list(word) + ["</w>"], count]
-
+    vocabulary = [list(word) + ["</w>"] for word in sorted(counts) if counts[word] >= min_frequency]
+    frequencies = [counts[word] for word in sorted(counts) if counts[word] >= min_frequency]
     pair_counts = Counter()
-    pair_words = defaultdict(set)
-    for word, (symbols, count) in vocab.items():
-        for pair in zip(symbols, symbols[1:]):
-            pair_counts[pair] += count
-            pair_words[pair].add(word)
-
+    index = defaultdict(set)
+    for i, symbols in enumerate(vocabulary):
+        for pair, occurrences in Counter(zip(symbols, symbols[1:])).items():
+            pair_counts[pair] += occurrences * frequencies[i]
+            index[pair].add(i)
+    heap = [(-count, pair) for pair, count in pair_counts.items()]
+    heapq.heapify(heap)
     merges = []
-    started = time.time()
     for step in range(num_merges):
-        if not pair_counts:
-            break
-        # при равной частоте берем лексикографически большую пару: так порядок
-        # слияний воспроизводится от запуска к запуску
-        (left, right), _ = max(pair_counts.items(), key=lambda item: (item[1], item[0]))
-        merges.append([left, right])
-        # счетчик выбранной пары не удаляем сразу: вычитание по затронутым
-        # словам само доведет его до нуля
-        affected = list(pair_words[(left, right)])
-        for word in affected:
-            symbols, count = vocab[word]
-            for pair in zip(symbols, symbols[1:]):
-                pair_counts[pair] -= count
-                if pair_counts[pair] == 0:
-                    del pair_counts[pair]
-                pair_words[pair].discard(word)
-
-            merged = []
-            i = 0
-            while i < len(symbols):
-                if i + 1 < len(symbols) and symbols[i] == left and symbols[i + 1] == right:
-                    merged.append(left + right)
-                    i += 2
+        while heap:
+            negative_count, pair = heapq.heappop(heap)
+            if -negative_count == pair_counts[pair] and pair_counts[pair] > 0:
+                break
+        else:
+            raise ValueError("Недостаточно пар для заданного числа слияний")
+        merges.append(pair)
+        changed = set()
+        for i in sorted(index[pair]):
+            before = vocabulary[i]
+            after = []
+            j = 0
+            while j < len(before):
+                if j + 1 < len(before) and (before[j], before[j + 1]) == pair:
+                    after.append(before[j] + before[j + 1])
+                    j += 2
                 else:
-                    merged.append(symbols[i])
-                    i += 1
-            vocab[word][0] = merged
+                    after.append(before[j])
+                    j += 1
+            old_pairs = Counter(zip(before, before[1:]))
+            new_pairs = Counter(zip(after, after[1:]))
+            for p in old_pairs.keys() | new_pairs.keys():
+                pair_counts[p] += (new_pairs[p] - old_pairs[p]) * frequencies[i]
+                changed.add(p)
+                if new_pairs[p]:
+                    index[p].add(i)
+                else:
+                    index[p].discard(i)
+            vocabulary[i] = after
+        for p in changed:
+            if pair_counts[p] > 0:
+                heapq.heappush(heap, (-pair_counts[p], p))
+    return merges
 
-            for pair in zip(merged, merged[1:]):
-                pair_counts[pair] += count
-                pair_words[pair].add(word)
 
-        if (step + 1) % 250 == 0:
-            log(f"  BPE: {step + 1} слияний, {time.time() - started:.1f} c")
-
-    return merges, vocab
-
-
-def bpe_encode(word: str, ranks: dict) -> list[str]:
-    """Применяет выученные слияния: каждый раз сливается пара с минимальным рангом."""
+def apply_bpe(word, ranks):
     symbols = list(word) + ["</w>"]
     while len(symbols) > 1:
-        best_index = None
-        best_rank = None
-        for i, pair in enumerate(zip(symbols, symbols[1:])):
-            rank = ranks.get(pair)
-            if rank is not None and (best_rank is None or rank < best_rank):
-                best_rank = rank
-                best_index = i
-        if best_index is None:
+        candidates = [(ranks[p], i) for i, p in enumerate(zip(symbols, symbols[1:])) if p in ranks]
+        if not candidates:
             break
-        symbols = (
-            symbols[:best_index]
-            + [symbols[best_index] + symbols[best_index + 1]]
-            + symbols[best_index + 2:]
-        )
+        _, i = min(candidates)
+        symbols[i:i + 2] = [symbols[i] + symbols[i + 1]]
     return symbols
 
 
-def run_bpe(text: str, fast: bool) -> tuple[dict, list[str]]:
-    num_merges = 200 if fast else 1500
-    min_freq = 2
-    words = corpus_words(text)
-    word_counts = Counter(words)
-    log(
-        f"BPE: {len(words)} слов, {len(word_counts)} типов, "
-        f"{sum(1 for c in word_counts.values() if c >= min_freq)} типов с частотой >= {min_freq}"
-    )
-
-    started = time.time()
-    merges, vocab = train_bpe(word_counts, num_merges, min_freq)
-    log(f"BPE: обучено {len(merges)} слияний за {time.time() - started:.1f} c")
-
-    ranks = {}
-    for i, (a, b) in enumerate(merges):
-        ranks.setdefault((a, b), i)
-
-    tokens_bpe = 0
-    for word, count in word_counts.items():
-        tokens_bpe += len(bpe_encode(word, ranks)) * count
-    chars = sum(len(word) * count for word, count in word_counts.items())
-
-    examples = {}
-    for word in ("наполеон", "андрей", "сказала", "неудовольствие", "лошадь"):
-        examples[word] = bpe_encode(word, ranks)
-
-    alphabet = set()
-    for word in word_counts:
-        alphabet.update(word)
-    vocab_size = len(alphabet) + 1 + len(merges)  # буквы + </w> + новые символы
-
-    artifact = {
-        "vocab_size": vocab_size,
-        "num_merges": len(merges),
-        "merges": merges,
-        "stats": {
-            "chars": chars,
-            "words": len(words),
-            "tokens_bpe": tokens_bpe,
-            "tokens_per_word": round(tokens_bpe / len(words), 3),
-            "compression_vs_chars": round(chars / tokens_bpe, 3),
-        },
-        "examples": examples,
-    }
-    log(
-        f"BPE: {artifact['stats']['tokens_per_word']} токена на слово, "
-        f"сжатие к буквам {artifact['stats']['compression_vs_chars']}"
-    )
-    return artifact, words
-
-
-# --------------------------------------------------------------------------- part 2: tokenizer
-
-_TOKENIZER = None
-
-
+@lru_cache(maxsize=1)
 def get_tokenizer():
-    """Ленивая загрузка токенизатора: функцию можно импортировать без моделей."""
-    global _TOKENIZER
-    if _TOKENIZER is None:
-        from transformers import AutoTokenizer
-
-        _TOKENIZER = AutoTokenizer.from_pretrained(MODEL_PATH)
-    return _TOKENIZER
+    from transformers import AutoTokenizer
+    return AutoTokenizer.from_pretrained(MODEL)
 
 
-def count_tokens(text: str) -> int:
-    """Сколько токенов Qwen3 занимает текст. Функция для будущих работ."""
-    tokenizer = get_tokenizer()
-    return len(tokenizer(text, add_special_tokens=False)["input_ids"])
+def count_tokens(text):
+    """Число токенов Qwen3 без автоматически добавленных спецтокенов."""
+    return len(get_tokenizer()(text, add_special_tokens=False)["input_ids"])
 
 
-def run_tokens_per_word(text: str, words: list[str]) -> dict:
-    tokenizer = get_tokenizer()
-
-    # сто слов корпуса: слова с 500-го по 600-й счету (нумерация с нуля)
-    ru_text = " ".join(words[500:600])
-    ru_tokens = tokenizer(ru_text, add_special_tokens=False)["input_ids"]
-
-    en_tokens = tokenizer(EN_PARAGRAPH, add_special_tokens=False)["input_ids"]
-    ru_words = 100
-    en_words = len(EN_PARAGRAPH.split())
-
-    ru_tpw = len(ru_tokens) / ru_words
-    en_tpw = len(en_tokens) / en_words
-
-    artifact = {
-        "tokenizer": MODEL_NAME,
-        "vocab_size": len(tokenizer),
-        "context_tokens": CONTEXT_TOKENS,
-        "ru": {
-            "words": ru_words,
-            "tokens": len(ru_tokens),
-            "tokens_per_word": round(ru_tpw, 3),
-            "words_in_context": int(CONTEXT_TOKENS / ru_tpw),
-        },
-        "en": {
-            "words": en_words,
-            "tokens": len(en_tokens),
-            "tokens_per_word": round(en_tpw, 3),
-            "words_in_context": int(CONTEXT_TOKENS / en_tpw),
-        },
-        "example_ru": [tokenizer.decode([token_id]) for token_id in ru_tokens[:18]],
-    }
-    log(
-        f"токенизатор: ru {artifact['ru']['tokens_per_word']} ток./слово, "
-        f"en {artifact['en']['tokens_per_word']} ток./слово"
-    )
-    return artifact
+def run_tokenization(corpus, fast):
+    all_words = words(corpus)
+    counts = Counter(all_words)
+    merges = train_bpe(counts, 200 if fast else 1500)
+    ranks = {tuple(pair): i for i, pair in enumerate(merges)}
+    encoded = {word: apply_bpe(word, ranks) for word in counts}
+    n_chars = sum(len(word) * freq for word, freq in counts.items())
+    n_tokens = sum(len(encoded[word]) * freq for word, freq in counts.items())
+    symbols = {symbol for tokens in encoded.values() for symbol in tokens}
+    save_json("bpe.json", {
+        "num_merges": len(merges), "vocab_size": len(symbols), "merges": merges,
+        "stats": {"chars": n_chars, "words": len(all_words), "tokens_bpe": n_tokens,
+                  "tokens_per_word": n_tokens / len(all_words), "compression_vs_chars": n_chars / n_tokens},
+        "examples": {word: apply_bpe(word, ranks) for word in ("наполеон", "сказала", "неудовольствие")},
+    })
+    ru = " ".join(all_words[500:600])
+    result = {"tokenizer": MODEL, "vocab_size": len(get_tokenizer()), "context_tokens": 4096}
+    for lang, paragraph, n_words in (("ru", ru, 100), ("en", EN_PARAGRAPH, len(EN_PARAGRAPH.split()))):
+        n = count_tokens(paragraph)
+        ratio = n / n_words
+        result[lang] = {"words": n_words, "tokens": n, "tokens_per_word": ratio,
+                        "words_in_context": int(4096 / ratio)}
+    result["example_ru"] = [get_tokenizer().decode([i]) for i in get_tokenizer()(ru, add_special_tokens=False)["input_ids"]]
+    save_json("tokens_per_word.json", result)
+    print(f"BPE: {len(merges)} merges; {n_chars / n_tokens:.3f} chars/token", flush=True)
 
 
-# --------------------------------------------------------------------------- part 3: vectors and search
+E5_MODEL = "intfloat/multilingual-e5-small"
 
-def qwen_embeddings(texts: list[str], tokenizer, model, max_length: int = 512,
-                    token_budget: int = 4096) -> tuple[np.ndarray, np.ndarray]:
-    """Средние input-эмбеддингов (static) и последнего слоя (contextual)."""
+
+def configure_torch():
     import torch
-
-    encoded = [
-        tokenizer(t, add_special_tokens=False, truncation=True, max_length=max_length)["input_ids"]
-        for t in texts
-    ]
-    dim = model.config.hidden_size
-    static = np.zeros((len(texts), dim), dtype=np.float32)
-    contextual = np.zeros((len(texts), dim), dtype=np.float32)
-
-    order = sorted(range(len(encoded)), key=lambda i: len(encoded[i]), reverse=True)
-    batches = []
-    batch, longest = [], 0
-    for idx in order:
-        length = max(1, len(encoded[idx]))
-        new_longest = max(longest, length)
-        if batch and (len(batch) + 1) * new_longest > token_budget:
-            batches.append((batch, longest))
-            batch, longest = [], 0
-            new_longest = length
-        batch.append(idx)
-        longest = new_longest
-    if batch:
-        batches.append((batch, longest))
-
-    pad_id = tokenizer.pad_token_id
-    if pad_id is None:
-        pad_id = tokenizer.eos_token_id
-    embed_layer = model.get_input_embeddings()
-
-    started = time.time()
-    for number, (batch, longest) in enumerate(batches, start=1):
-        input_ids = torch.full((len(batch), longest), pad_id, dtype=torch.long)
-        attention_mask = torch.zeros((len(batch), longest), dtype=torch.long)
-        for row, idx in enumerate(batch):
-            ids = encoded[idx]
-            if ids:
-                input_ids[row, :len(ids)] = torch.tensor(ids, dtype=torch.long)
-                attention_mask[row, :len(ids)] = 1
-        with torch.inference_mode():
-            inputs = embed_layer(input_ids)
-            mask = attention_mask.unsqueeze(-1).to(inputs.dtype)
-            static_batch = (inputs * mask).sum(1) / mask.sum(1)
-            # last_hidden_state это и есть выход последнего слоя после финальной нормы
-            hidden = model.model(input_ids=input_ids, attention_mask=attention_mask,
-                                 use_cache=False).last_hidden_state
-            contextual_batch = (hidden * mask).sum(1) / mask.sum(1)
-        for row, idx in enumerate(batch):
-            static[idx] = static_batch[row].float().cpu().numpy()
-            contextual[idx] = contextual_batch[row].float().cpu().numpy()
-        if number % 10 == 0 or number == len(batches):
-            log(
-                f"  Qwen: батч {number}/{len(batches)}, "
-                f"{time.time() - started:.1f} c"
-            )
-    return static, contextual
+    torch.manual_seed(0)
+    torch.set_num_threads(min(4, os.cpu_count() or 1))
+    return torch.device("cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
 
 
-def normalize_rows(matrix: np.ndarray) -> np.ndarray:
-    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-    norms[norms == 0] = 1.0
-    return matrix / norms
-
-
-def e5_embeddings(texts: list[str], prefix: str, tokenizer, model,
-                  batch_size: int = 16) -> np.ndarray:
+def load_qwen(device):
     import torch
+    from transformers import AutoModel
+    # AutoModel не вычисляет ненужные для этой работы logits по всему словарю.
+    return AutoModel.from_pretrained(MODEL, torch_dtype=torch.float32,
+                                     attn_implementation="eager").to(device).eval()
 
+
+def select_paragraphs(corpus, fast):
+    selected = [line.strip() for line in corpus.splitlines()
+                if 40 <= len(WORD_RE.findall(line.lower())) <= 120]
+    return [{"id": i, "text": text} for i, text in enumerate(selected[:60 if fast else 500])]
+
+
+def mean_pool(hidden, mask):
+    return (hidden * mask.unsqueeze(-1)).sum(1) / mask.sum(1, keepdim=True)
+
+
+def encode_qwen(texts, model, device, contextual=True):
+    import torch
     vectors = []
-    started = time.time()
-    for start in range(0, len(texts), batch_size):
-        batch = [prefix + t for t in texts[start:start + batch_size]]
-        inputs = tokenizer(batch, padding=True, truncation=True, max_length=512,
-                           return_tensors="pt")
-        with torch.inference_mode():
-            hidden = model(**inputs).last_hidden_state
-            mask = inputs["attention_mask"].unsqueeze(-1).to(hidden.dtype)
-            mean = (hidden * mask).sum(1) / mask.sum(1)
-            mean = torch.nn.functional.normalize(mean, dim=-1)
-        vectors.append(mean.float().cpu().numpy())
-        if (start // batch_size + 1) % 10 == 0:
-            log(
-                f"  e5: {min(start + batch_size, len(texts))}/{len(texts)}, "
-                f"{time.time() - started:.1f} c"
-            )
-    return np.concatenate(vectors, axis=0)
+    with torch.inference_mode():
+        for i, text in enumerate(texts):
+            inputs = get_tokenizer()(text, add_special_tokens=False, return_tensors="pt").to(device)
+            if contextual:
+                output = model(**inputs, output_hidden_states=True, use_cache=False)
+                hidden = output.hidden_states[-1]
+                vector = mean_pool(hidden, inputs.attention_mask)
+                del output, hidden
+            else:
+                vector = mean_pool(model.get_input_embeddings()(inputs.input_ids), inputs.attention_mask)
+            vectors.append(vector.float().cpu())
+            if len(texts) > 20 and (i + 1) % 50 == 0:
+                print(f"Qwen {'contextual' if contextual else 'static'}: {i + 1}/{len(texts)}", flush=True)
+    return torch.nn.functional.normalize(torch.cat(vectors), p=2, dim=1)
 
 
-def run_search(paragraphs: list[dict]) -> dict:
+def encode_e5(texts, tokenizer, model, device, query=False):
     import torch
-    from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
+    prefix = "query: " if query else "passage: "
+    vectors = []
+    with torch.inference_mode():
+        for start in range(0, len(texts), 8):
+            inputs = tokenizer([prefix + text for text in texts[start:start + 8]],
+                               padding=True, truncation=True, max_length=512,
+                               return_tensors="pt").to(device)
+            hidden = model(**inputs).last_hidden_state
+            vectors.append(mean_pool(hidden, inputs.attention_mask).float().cpu())
+    return torch.nn.functional.normalize(torch.cat(vectors), p=2, dim=1)
 
-    log("загружаю Qwen3 для поиска")
-    tokenizer = get_tokenizer()
-    model = AutoModelForCausalLM.from_pretrained(
-        MODEL_PATH, dtype=torch.float32, attn_implementation="eager"
-    ).eval()
 
+class SearchIndex:
+    """Косинусный поиск. encode_query принимает список строк и возвращает матрицу."""
+    def __init__(self, paragraphs, vectors, encode_query):
+        self.paragraphs = paragraphs
+        self.vectors = vectors
+        self.encode_query = encode_query
+
+    def search(self, query, k=5):
+        if not 1 <= k <= len(self.paragraphs):
+            raise ValueError("k должен быть от 1 до числа абзацев")
+        vector = self.encode_query([query])[0]
+        scores = self.vectors @ vector
+        # При равенстве оценок меньший id идёт первым!!!
+        order = sorted(range(len(scores)), key=lambda i: (-float(scores[i]), i))[:k]
+        return [self.paragraphs[i]["id"] for i in order]
+
+
+@lru_cache(maxsize=1)
+def get_default_search_index():
+    """Индекс E5 по 500 абзацам: лениво строится один раз на процесс."""
+    from transformers import AutoModel, AutoTokenizer
+    device = configure_torch()
+    paragraphs = select_paragraphs(load_corpus(), fast=False)
+    tokenizer = AutoTokenizer.from_pretrained(E5_MODEL)
+    model = AutoModel.from_pretrained(E5_MODEL).to(device).eval()
+    vectors = encode_e5([p["text"] for p in paragraphs], tokenizer, model, device)
+    return SearchIndex(paragraphs, vectors,
+                       lambda texts: encode_e5(texts, tokenizer, model, device, query=True))
+
+
+def search(query, k=5, *, index=None):
+    """По умолчанию поиск E5; готовый собственный индекс можно передать явно."""
+    if index is None:
+        index = get_default_search_index()
+    return index.search(query, k)
+
+
+def run_search(corpus, fast, attention_callback=None):
+    import gc
+    from transformers import AutoModel, AutoTokenizer
+    device = configure_torch()
+    paragraphs = select_paragraphs(corpus, fast)
+    save_json("paragraphs.json", paragraphs)
+    queries = json.loads((HERE / "queries.json").read_text(encoding="utf-8-sig"))
+    for query in queries:
+        hits = [p["id"] for p in paragraphs if query["answer_phrase"] in p["text"]]
+        if not hits:
+            raise ValueError(f"В отобранных абзацах нет ответа: {query['answer_phrase']}")
+        query.update(answer_id=hits[0], top={})
     texts = [p["text"] for p in paragraphs]
-    static, contextual = qwen_embeddings(texts, tokenizer, model)
-    query_texts = [q["query"] for q in QUERIES]
-    static_q, contextual_q = qwen_embeddings(query_texts, tokenizer, model)
-
-    log("загружаю multilingual-e5-small")
-    e5_tokenizer = AutoTokenizer.from_pretrained(ENCODER_PATH)
-    e5_model = AutoModel.from_pretrained(ENCODER_PATH).eval()
-    e5 = e5_embeddings(texts, "passage: ", e5_tokenizer, e5_model)
-    e5_q = e5_embeddings(query_texts, "query: ", e5_tokenizer, e5_model)
-    del e5_model
+    print(f"Поиск: {len(paragraphs)} абзацев, устройство {device}", flush=True)
+    qwen = load_qwen(device)
+    for method in ("static", "contextual"):
+        encoder = lambda batch, contextual=(method == "contextual"): encode_qwen(batch, qwen, device, contextual)
+        index = SearchIndex(paragraphs, encoder(texts), encoder)
+        for q in queries:
+            q["top"][method] = index.search(q["query"], 5)
+        del index, encoder
+    if attention_callback is not None:
+        attention_callback(qwen, device)
+    del qwen
     gc.collect()
-
-    matrices = {
-        "static": normalize_rows(static),
-        "contextual": normalize_rows(contextual),
-        "e5": normalize_rows(e5),
-    }
-    query_matrices = {
-        "static": normalize_rows(static_q),
-        "contextual": normalize_rows(contextual_q),
-        "e5": normalize_rows(e5_q),
-    }
-
-    hits = {name: 0 for name in matrices}
-    query_artifacts = []
-    for qi, query in enumerate(QUERIES):
-        answer_ids = [p["id"] for p in paragraphs if query["answer_phrase"] in p["text"]]
-        if not answer_ids:
-            raise RuntimeError(f"фраза не найдена в корпусе: {query['answer_phrase']}")
-        answer_id = answer_ids[0]
-        top = {}
-        for name, matrix in matrices.items():
-            scores = matrix @ query_matrices[name][qi]
-            top[name] = [int(i) for i in np.argsort(-scores)[:K]]
-            if answer_id in top[name]:
-                hits[name] += 1
-        query_artifacts.append(
-            {
-                "query": query["query"],
-                "answer_phrase": query["answer_phrase"],
-                "answer_id": answer_id,
-                "top": top,
-            }
-        )
-
-    artifact = {
-        "k": K,
-        "n_paragraphs": len(paragraphs),
-        "queries": query_artifacts,
-        "recall_at_k": {name: round(hits[name] / len(QUERIES), 3) for name in matrices},
-    }
-    log(f"recall@5: {artifact['recall_at_k']}")
-
-    del model
-    gc.collect()
-    return artifact
+    if device.type == "cuda":
+        import torch
+        torch.cuda.empty_cache()
+    e5_tokenizer = AutoTokenizer.from_pretrained(E5_MODEL)
+    e5 = AutoModel.from_pretrained(E5_MODEL).to(device).eval()
+    index = SearchIndex(paragraphs, encode_e5(texts, e5_tokenizer, e5, device),
+                        lambda batch: encode_e5(batch, e5_tokenizer, e5, device, query=True))
+    for q in queries:
+        q["top"]["e5"] = index.search(q["query"], 5)
+    recall = {method: sum(q["answer_id"] in q["top"][method] for q in queries) / len(queries)
+              for method in ("static", "contextual", "e5")}
+    save_json("search.json", {"k": 5, "n_paragraphs": len(paragraphs), "queries": queries,
+                              "recall_at_k": recall})
+    print(f"Recall@5: {recall}", flush=True)
 
 
-# --------------------------------------------------------------------------- part 4: attention
-
-def tokenize_with_spans(tokenizer, text: str):
-    enc = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
-    return enc["input_ids"], enc["offset_mapping"]
+SENTENCE = "Врач осмотрел пациента и сказал, что его анализы готовы."
+INSTRUCTION = "Отвечай только по-русски и в конце каждого ответа ставь слово КОНЕЦ."
 
 
-def span_positions(offsets, text: str, word: str) -> list[int]:
-    start = text.find(word)
-    if start < 0:
-        raise ValueError(f"нет слова {word!r} в предложении")
+def span_positions(text, word, offsets):
+    start = text.index(word)
     end = start + len(word)
-    return [i for i, (s, e) in enumerate(offsets) if e > start and s < end]
+    return [i for i, (left, right) in enumerate(offsets) if left < end and right > start]
 
 
-def run_attention_map(tokenizer, model) -> dict:
+def run_attention(model, device, corpus, fast):
+    import csv
     import torch
     import matplotlib
-
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-
-    ids, offsets = tokenize_with_spans(tokenizer, SENTENCE)
-    pronoun_pos = span_positions(offsets, SENTENCE, "его")
-    antecedent_pos = span_positions(offsets, SENTENCE, "пациента")
-
-    with torch.inference_mode():
-        out = model(input_ids=torch.tensor([ids], dtype=torch.long),
-                    output_attentions=True)
-    attentions = out.attentions
-    rows = torch.stack([a[0, :, pronoun_pos[-1], :].float() for a in attentions])
-    share = rows[:, :, antecedent_pos].sum(-1)
-    best = int(share.argmax())
-    best_layer, best_head = divmod(best, share.shape[1])
-    weights = rows[best_layer, best_head].tolist()
-
-    artifact = {
-        "sentence": SENTENCE,
-        "tokens": [tokenizer.decode([token_id]) for token_id in ids],
-        "pronoun_pos": pronoun_pos,
-        "antecedent_pos": antecedent_pos,
-        "best_layer": best_layer,
-        "best_head": best_head,
-        "weights": weights,
-        "share_on_antecedent": float(sum(weights[i] for i in antecedent_pos)),
-    }
-    log(
-        f"внимание: лучшая голова слой {best_layer}, голова {best_head}, "
-        f"доля на антецедент {artifact['share_on_antecedent']:.4f}"
-    )
-
-    labels = artifact["tokens"]
-    colors = [
-        "#c0392b" if i in antecedent_pos else "#2471a3" if i in pronoun_pos else "#666666"
-        for i in range(len(labels))
-    ]
-    fig, ax = plt.subplots(figsize=(12, 4))
-    ax.bar(range(len(labels)), weights, color=colors)
-    ax.set_xticks(range(len(labels)))
-    ax.set_xticklabels(labels, rotation=60, ha="right", fontsize=9)
-    ax.set_ylabel("вес внимания")
-    ax.set_title(
-        f"«его» смотрит на «пациента»: слой {best_layer}, голова {best_head}, "
-        f"доля {artifact['share_on_antecedent']:.3f}"
-    )
-    fig.tight_layout()
-    fig.savefig(ARTIFACTS / "attention_map.png", dpi=150)
-    plt.close(fig)
-
-    return artifact
-
-
-def run_dilution(tokenizer, model, words: list[str], fast: bool) -> list[dict]:
-    import torch
-
-    lengths = (64, 256, 768) if fast else (128, 512, 1024)
-    prefix = tokenizer(INSTRUCTION + "\n", add_special_tokens=False)["input_ids"]
-    filler_ids = tokenizer(
-        " ".join(words[20000:30000]), add_special_tokens=False
-    )["input_ids"]
-
-    rows = []
-    for context_len in lengths:
-        ids = prefix + filler_ids[: context_len - len(prefix)]
-        with torch.inference_mode():
-            out = model(input_ids=torch.tensor([ids], dtype=torch.long),
-                        output_attentions=True)
-        # среднее по слоям и головам, строка последнего токена
-        row = None
-        for attention in out.attentions:
-            part = attention[0, :, -1, :].float().mean(0)
-            row = part.clone() if row is None else row + part
-        row = row / len(out.attentions)
-        row = row.tolist()
-        del out
-        gc.collect()
-
-        instruction_len = len(prefix) - 1  # без первого токена
-        share = sum(row[1:len(prefix)])
-        sink = row[0]
-        uniform = instruction_len / len(ids)
-        rows.append(
-            {
-                "context_len": len(ids),
-                "instruction_len": instruction_len,
-                "share_on_instruction": share,
-                "sink_share": sink,
-                "uniform_share": uniform,
-            }
-        )
-        log(
-            f"размывание: {len(ids)} токенов, на инструкцию {share:.5f} "
-            f"(равномерно {uniform:.5f}), сток {sink:.5f}"
-        )
-    return rows
-
-
-def write_dilution_csv(rows: list[dict]) -> None:
-    path = ARTIFACTS / "dilution.csv"
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(
-            f,
-            fieldnames=[
-                "context_len",
-                "instruction_len",
-                "share_on_instruction",
-                "sink_share",
-                "uniform_share",
-            ],
-            lineterminator="\n",
-        )
-        writer.writeheader()
-        for row in rows:
-            writer.writerow(
-                {
-                    key: (f"{value:.5f}" if isinstance(value, float) else value)
-                    for key, value in row.items()
-                }
-            )
-
-
-# --------------------------------------------------------------------------- main
-
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--fast", action="store_true", help="быстрый режим для CI")
-    args = parser.parse_args()
-
-    fast = args.fast
-    ARTIFACTS.mkdir(parents=True, exist_ok=True)
-    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-    torch_threads = max(1, os.cpu_count() or 1)
-    try:
-        import torch
-
-        torch.set_num_threads(torch_threads)
-    except Exception:
-        pass
-
-    started = time.time()
-    text = read_corpus()
-    log(f"корпус: {len(text)} символов, режим {'--fast' if fast else 'полный'}")
-
-    log("--- часть 1: BPE")
-    bpe, words = run_bpe(text, fast)
-    dump_json(ARTIFACTS / "bpe.json", bpe)
-
-    log("--- часть 2: токенизатор и бюджет контекста")
-    tokens_per_word = run_tokens_per_word(text, words)
-    dump_json(ARTIFACTS / "tokens_per_word.json", tokens_per_word)
-
-    log("--- часть 3: абзацы, векторы и поиск")
-    paragraphs = make_paragraphs(text, 60 if fast else 500)
-    dump_json(ARTIFACTS / "paragraphs.json", paragraphs)
-    log(f"абзацев: {len(paragraphs)}")
-    search = run_search(paragraphs)
-    dump_json(ARTIFACTS / "search.json", search)
-
-    log("--- часть 4: внимание")
-    import torch
-    from transformers import AutoModelForCausalLM
-
-    model = AutoModelForCausalLM.from_pretrained(
-        MODEL_PATH, dtype=torch.float32, attn_implementation="eager"
-    ).eval()
     tokenizer = get_tokenizer()
-    attention_map = run_attention_map(tokenizer, model)
-    dump_json(ARTIFACTS / "attention_map.json", attention_map)
-    dilution = run_dilution(tokenizer, model, words, fast)
-    write_dilution_csv(dilution)
+    encoding = tokenizer(SENTENCE, add_special_tokens=False, return_offsets_mapping=True,
+                         return_tensors="pt")
+    offsets = encoding.pop("offset_mapping")[0].tolist()
+    pronoun = span_positions(SENTENCE, "его", offsets)
+    antecedent = span_positions(SENTENCE, "пациента", offsets)
+    with torch.inference_mode():
+        output = model(**encoding.to(device), output_attentions=True, use_cache=False)
+    candidates = []
+    for layer, attention in enumerate(output.attentions):
+        rows = attention[0, :, pronoun[-1], :].float().cpu()
+        for head, row in enumerate(rows):
+            candidates.append((float(row[antecedent].sum()), layer, head, row.tolist()))
+    share, layer, head, weights = max(candidates, key=lambda x: x[0])
+    ids = encoding.input_ids[0].tolist()
+    tokens = [tokenizer.decode([i]) for i in ids]
+    save_json("attention_map.json", {
+        "sentence": SENTENCE, "tokens": tokens, "pronoun_pos": pronoun,
+        "antecedent_pos": antecedent, "best_layer": layer, "best_head": head,
+        "weights": weights, "share_on_antecedent": share,
+    })
+    del output, candidates
+    fig, ax = plt.subplots(figsize=(12, 4.5))
+    colors = ["#d8753e" if i in antecedent else "#417cac" for i in range(len(tokens))]
+    ax.bar(range(len(tokens)), weights, color=colors)
+    ax.set_xticks(range(len(tokens)), tokens, rotation=55, ha="right")
+    ax.set_ylabel("Вес внимания")
+    ax.set_title(f"«его» → «пациента»: слой {layer}, голова {head}; доля {share:.3f}")
+    fig.tight_layout()
+    fig.savefig(ARTIFACTS / "attention_map.png", dpi=160)
+    plt.close(fig)
+    print(f"Внимание: слой {layer}, голова {head}, доля {share:.6f}", flush=True)
 
-    log(f"готово за {(time.time() - started) / 60:.1f} минут")
-    log(f"артефакты: {ARTIFACTS}")
+    # Фиксированный наполнитель из демонстрации лекции 2:
+    # нормализованные русские слова с позициями 20000:30000.
+    # Отдельная токенизация префикса сохраняет его одинаковым для всех длин.
+    prefix_ids = tokenizer(INSTRUCTION + "\n", add_special_tokens=False)["input_ids"]
+    filler = " ".join(words(corpus)[20000:30000])
+    filler_ids = tokenizer(filler, add_special_tokens=False)["input_ids"]
+    instruction_pos = list(range(1, len(prefix_ids)))
+    rows = []
+    for length in ((64, 256, 768) if fast else (128, 512, 1024)):
+        ids = prefix_ids + filler_ids[:length - len(prefix_ids)]
+        inputs = torch.tensor([ids], device=device)
+        assert inputs.shape[1] == length
+        last_rows = []
+
+        def collect_last_row(original_forward):
+            def forward(*arguments, **kwargs):
+                hidden, attention = original_forward(*arguments, **kwargs)
+                last_rows.append(attention[0, :, -1, :].float().mean(0).cpu())
+                # Возвращаем None до внутреннего сборщика Transformers:
+                # обычный forward_hook срабатывал бы уже после сохранения карты.
+                return hidden, None
+            return forward
+
+        originals = [(block.self_attn, block.self_attn.forward) for block in model.layers]
+        for module, original in originals:
+            module.forward = collect_last_row(original)
+        try:
+            with torch.inference_mode():
+                output = model(input_ids=inputs, output_attentions=True, use_cache=False)
+        finally:
+            for module, original in originals:
+                module.forward = original
+        assert not output.attentions, "Полные карты не должны оставаться в памяти"
+        average = torch.stack(last_rows).mean(0)
+        rows.append({"context_len": length, "instruction_len": len(instruction_pos),
+                     "share_on_instruction": float(average[instruction_pos].sum()),
+                     "sink_share": float(average[0]),
+                     "uniform_share": len(instruction_pos) / length})
+        del output, last_rows
+        print(f"Размывание {length}: {rows[-1]}", flush=True)
+    with (ARTIFACTS / "dilution.csv").open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
 
 
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--fast", action="store_true", help="быстрый режим для CI")
+    args = ap.parse_args()
+    start = time.perf_counter()
+    corpus = load_corpus()
+    run_tokenization(corpus, args.fast)
+    run_search(corpus, args.fast, attention_callback=
+               lambda model, device: run_attention(model, device, corpus, args.fast))
+    print(f"Готово за {time.perf_counter() - start:.1f} с", flush=True)
+
+
+if __name__ == "__main__":
+    main()
 if __name__ == "__main__":
     main()
