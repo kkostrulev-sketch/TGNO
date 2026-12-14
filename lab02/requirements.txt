@@ -1,0 +1,6 @@
+torch>=2.6
+transformers==4.57.6
+matplotlib>=3.8
+numpy>=1.26
+sentencepiece>=0.2
+pytest>=8
